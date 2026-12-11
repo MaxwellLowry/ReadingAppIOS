@@ -40,6 +40,10 @@ jobs:
             grep -E "error:" xcodebuild.log | sed -E 's#^/Users/runner/work/[^ ]*/Readalong/##' | sort -u | head -10 | while IFS= read -r l; do echo "::error::$l"; done
             grep -E "error:" xcodebuild.log | sort -u | head -60 > errors.txt || true
             [ -s errors.txt ] || tail -40 xcodebuild.log | while IFS= read -r l; do echo "::warning::$l"; done
+            F=$(find build -name 'arm64.swiftinterface' -path '*MediaPipeTasksAudio*' | head -1)
+            { xcodebuild -version; ls /Applications | grep -i xcode; [ -n "$F" ] && head -4 "$F" && sed -n '100,140p' "$F"; } > diag.txt 2>&1 || true
+            msg=$(sed -e 's/%/%25/g' diag.txt | awk '{printf "%s%%0A", $0}')
+            echo "::warning title=diag::$msg"
             exit 1
           fi
 
