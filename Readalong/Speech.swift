@@ -91,6 +91,14 @@ final class SpeechController: NSObject, ObservableObject {
 
     func play(from i: Int? = nil) {
         guard !sentences.isEmpty else { return }
+        if i == nil && usingNeural && neuralPaused {
+            neuralPaused = false
+            player.play()
+            isPlaying = true
+            Streak.touch()
+            updateNowPlaying()
+            return
+        }
         let start = min(max(0, i ?? sentence), sentences.count - 1)
         stopSynth()
         sentence = start
@@ -100,6 +108,10 @@ final class SpeechController: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [])
         try? session.setActive(true)
+
+        if Settings.shared.engine == "kokoro" && KokoroModel.shared.isReady {
+            if playNeural(from: start) { return }
+        }
 
         let voice = Voices.pick(Settings.shared.voiceID)
         let rate = Voices.avRate(Settings.shared.rate)
@@ -119,6 +131,13 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     func pause() {
+        if usingNeural {
+            player.pause()
+            neuralPaused = true
+            isPlaying = false
+            updateNowPlaying()
+            return
+        }
         stopSynth()
         isPlaying = false
         word = nil
@@ -133,14 +152,25 @@ final class SpeechController: NSObject, ObservableObject {
         if isPlaying {
             play(from: c)
         } else {
+            stopSynth()
             sentence = c
             word = nil
             reachedEnd = false
         }
     }
 
-    /// Restart the current sentence so new voice or speed settings apply.
-    func refreshIfPlaying() { if isPlaying { play(from: sentence) } }
+    /// Apply new voice or speed settings. Speed changes on natural voices apply instantly.
+    func refreshIfPlaying() {
+        if usingNeural && Settings.shared.engine == "kokoro" && neuralVoice == Settings.shared.kokoroVoice {
+            timePitch.rate = Float(Settings.shared.rate)
+            return
+        }
+        if isPlaying {
+            play(from: sentence)
+        } else if usingNeural {
+            stopSynth()
+        }
+    }
 
     func stop() {
         stopSynth()
@@ -152,6 +182,194 @@ final class SpeechController: NSObject, ObservableObject {
         ids.removeAll()
         queue.removeAll()
         if synth.isSpeaking || synth.isPaused { synth.stopSpeaking(at: .immediate) }
+        stopNeural()
+    }
+
+    // MARK: - Natural voices (Kokoro)
+
+    @Published private(set) var preparingVoice = false
+
+    private let audioEngine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let timePitch = AVAudioUnitTimePitch()
+    private var graphReady = false
+    private var usingNeural = false
+    private var neuralPaused = false
+    private var neuralVoice = ""
+    private var neuralToken = 0
+    private var neuralTask: Task<Void, Never>?
+    private var wordTimer: Timer?
+    private var framesScheduled: AVAudioFramePosition = 0
+    private let neuralRate: Double = 24_000
+
+    private struct Chunk {
+        let index: Int
+        let start: AVAudioFramePosition
+        let frames: AVAudioFramePosition
+        let words: [NeuralWord]
+        let ranges: [NSRange]
+    }
+    private var chunks: [Chunk] = []
+
+    private func setupGraph() {
+        guard !graphReady, let fmt = AVAudioFormat(standardFormatWithSampleRate: neuralRate, channels: 1) else { return }
+        audioEngine.attach(player)
+        audioEngine.attach(timePitch)
+        audioEngine.connect(player, to: timePitch, format: fmt)
+        audioEngine.connect(timePitch, to: audioEngine.mainMixerNode, format: fmt)
+        graphReady = true
+    }
+
+    /// Returns false if the audio engine couldn't start (the caller then uses iPhone voices).
+    private func playNeural(from start: Int) -> Bool {
+        setupGraph()
+        guard graphReady else { return false }
+        timePitch.rate = Float(Settings.shared.rate)
+        do {
+            if !audioEngine.isRunning { try audioEngine.start() }
+        } catch {
+            return false
+        }
+        player.play()
+        usingNeural = true
+        neuralPaused = false
+        preparingVoice = true
+        neuralVoice = Settings.shared.kokoroVoice
+        lastIndex = sentences.count - 1
+        isPlaying = true
+        Streak.touch()
+        updateNowPlaying()
+
+        neuralToken += 1
+        let token = neuralToken
+        let voice = neuralVoice
+        let list = sentences
+        neuralTask = Task { [weak self] in
+            for k in start..<list.count {
+                // Stay about three sentences ahead of what is playing.
+                while let s = self, s.neuralToken == token, s.chunks.filter({ $0.index >= s.sentence }).count >= 3 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if Task.isCancelled { return }
+                }
+                if Task.isCancelled { return }
+                do {
+                    let audio = try await KokoroModel.shared.engine.synthesize(list[k], voice: voice)
+                    guard let s = self, s.neuralToken == token, !Task.isCancelled else { return }
+                    s.schedule(audio, index: k, isLast: k == list.count - 1, token: token)
+                } catch {
+                    if Task.isCancelled { return }
+                    continue
+                }
+            }
+        }
+
+        wordTimer?.invalidate()
+        wordTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickNeural() }
+        }
+        return true
+    }
+
+    private func stopNeural() {
+        guard usingNeural || neuralTask != nil else { return }
+        neuralToken += 1
+        neuralTask?.cancel()
+        neuralTask = nil
+        wordTimer?.invalidate()
+        wordTimer = nil
+        if graphReady { player.stop() }
+        chunks = []
+        framesScheduled = 0
+        usingNeural = false
+        neuralPaused = false
+        preparingVoice = false
+    }
+
+    private func schedule(_ a: NeuralAudio, index: Int, isLast: Bool, token: Int) {
+        guard !a.samples.isEmpty, index < sentences.count else { return }
+        let gap = Int(neuralRate * 0.12)
+        let total = a.samples.count + gap
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: neuralRate, channels: 1),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(total)),
+              let dst = buf.floatChannelData?[0] else { return }
+        buf.frameLength = AVAudioFrameCount(total)
+        a.samples.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress { dst.update(from: base, count: a.samples.count) }
+        }
+        (dst + a.samples.count).update(repeating: 0, count: gap)
+
+        let text = sentences[index]
+        let words = a.words.isEmpty ? Self.estimateWords(text, seconds: Double(a.samples.count) / neuralRate) : a.words
+        chunks.append(Chunk(index: index, start: framesScheduled, frames: AVAudioFramePosition(total),
+                            words: words, ranges: Self.ranges(for: words, in: text)))
+        framesScheduled += AVAudioFramePosition(total)
+        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in self?.neuralChunkDone(index: index, isLast: isLast, token: token) }
+        }
+    }
+
+    private func neuralChunkDone(index: Int, isLast: Bool, token: Int) {
+        guard token == neuralToken else { return }
+        chunks.removeAll { $0.index < index }
+        if isLast {
+            stopNeural()
+            isPlaying = false
+            word = nil
+            reachedEnd = true
+            updateNowPlaying()
+        }
+    }
+
+    private func tickNeural() {
+        guard usingNeural, let nodeTime = player.lastRenderTime,
+              let pt = player.playerTime(forNodeTime: nodeTime) else { return }
+        let pos = pt.sampleTime
+        guard let c = chunks.last(where: { $0.start <= pos }), pos < c.start + c.frames else { return }
+        if preparingVoice { preparingVoice = false }
+        if sentence != c.index {
+            sentence = c.index
+            word = nil
+        }
+        let t = Double(pos - c.start) / neuralRate
+        if let i = c.words.lastIndex(where: { $0.start <= t }), i < c.ranges.count,
+           c.ranges[i].location != NSNotFound, word != c.ranges[i] {
+            word = c.ranges[i]
+        }
+    }
+
+    /// Maps the model's word timings onto UTF-16 ranges inside the sentence.
+    private static func ranges(for words: [NeuralWord], in text: String) -> [NSRange] {
+        let ns = text as NSString
+        var cursor = 0
+        return words.map { w in
+            if w.startChar >= 0, w.endChar <= ns.length, w.endChar > w.startChar {
+                let r = NSRange(location: w.startChar, length: w.endChar - w.startChar)
+                if ns.substring(with: r).caseInsensitiveCompare(w.word) == .orderedSame {
+                    cursor = NSMaxRange(r)
+                    return r
+                }
+            }
+            let token = w.word.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
+            guard !token.isEmpty, cursor < ns.length else { return NSRange(location: NSNotFound, length: 0) }
+            let r = ns.range(of: token, options: .caseInsensitive, range: NSRange(location: cursor, length: ns.length - cursor))
+            if r.location != NSNotFound { cursor = NSMaxRange(r) }
+            return r
+        }
+    }
+
+    /// Fallback timing when the model gives no word timestamps: spread words by length.
+    private static func estimateWords(_ text: String, seconds: Double) -> [NeuralWord] {
+        let ns = text as NSString
+        let re = try? NSRegularExpression(pattern: #"\S+"#)
+        let ms = re?.matches(in: text, range: NSRange(location: 0, length: ns.length)) ?? []
+        let totalChars = max(1, ms.reduce(0) { $0 + $1.range.length })
+        var t = 0.0
+        return ms.map { m in
+            let d = seconds * Double(m.range.length) / Double(totalChars)
+            defer { t += d }
+            return NeuralWord(word: ns.substring(with: m.range), startChar: m.range.location,
+                              endChar: NSMaxRange(m.range), start: t, end: t + d)
+        }
     }
 
     fileprivate func started(_ id: ObjectIdentifier) {

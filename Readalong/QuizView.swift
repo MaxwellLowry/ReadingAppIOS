@@ -13,6 +13,29 @@ struct QuizView: View {
     @State private var finished = false
     @State private var summary = ""
     @State private var keyPoints: [String] = []
+    @State private var aiSummary: String?
+    @State private var aiNote: String?
+    @State private var aiWorking = false
+
+    private func compare() {
+        if let reason = AISummary.unavailableReason {
+            aiNote = reason
+            keyPoints = TextUtil.keyPoints(ctx.text)
+            return
+        }
+        if aiSummary != nil { return }
+        aiWorking = true
+        aiNote = nil
+        Task {
+            do {
+                aiSummary = try await AISummary.summarize(ctx.text)
+            } catch {
+                aiNote = "Couldn't write an AI summary (\(error.localizedDescription)). Here are the key sentences instead."
+                keyPoints = TextUtil.keyPoints(ctx.text)
+            }
+            aiWorking = false
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -112,25 +135,50 @@ struct QuizView: View {
 
     @ViewBuilder private var summaryView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("In 2 to 4 sentences: what happened, or what was the main idea?")
+            Text("In 2 to 4 sentences: what happened, or what was the main idea? Then compare it with the AI's summary.")
             TextEditor(text: $summary)
-                .frame(minHeight: 150)
+                .frame(minHeight: 140)
                 .padding(8)
                 .scrollContentBackground(.hidden)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-            Button("Compare with key points") { keyPoints = TextUtil.keyPoints(ctx.text) }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(TextUtil.wordCount(summary) < 5)
+            Button(TextUtil.wordCount(summary) < 5 ? "Just show me the summary" : "Compare with the AI summary") {
+                compare()
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(aiWorking)
+
+            if aiWorking {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Summarizing the chapter on your iPhone…").foregroundStyle(.secondary)
+                }
+            }
+
+            if let ai = aiSummary {
+                Text("AI summary").font(.headline).padding(.top, 8)
+                Text(ai)
+                    .font(.system(.body, design: .serif))
+                    .padding(14)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                Text("Written on-device by Apple Intelligence. It can make mistakes.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let note = aiNote {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
+            }
 
             if !keyPoints.isEmpty {
-                Text("Key points from the text").font(.headline).padding(.top, 8)
+                Text("Key sentences from the text").font(.headline).padding(.top, 8)
                 ForEach(keyPoints, id: \.self) { k in
                     HStack(alignment: .top, spacing: 8) {
                         Text("•")
                         Text(k).font(.system(.body, design: .serif))
                     }
                 }
-                Text("How close was your summary?").padding(.top, 8)
+            }
+
+            if aiSummary != nil || !keyPoints.isEmpty {
+                Text(TextUtil.wordCount(summary) < 5 ? "How well did you remember this?" : "How close was your summary?").padding(.top, 8)
                 HStack {
                     Button("Got most of it") { onDone("summary", 100) }
                     Button("Got some") { onDone("summary", 60) }

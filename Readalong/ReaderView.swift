@@ -156,7 +156,7 @@ struct ReaderView: View {
             }
             .accessibilityLabel("Next sentence")
 
-            Text(minutesLeft)
+            Text(speech.preparingVoice ? "Loading voice…" : minutesLeft)
                 .font(.caption)
                 .opacity(0.85)
                 .frame(minWidth: 64, alignment: .trailing)

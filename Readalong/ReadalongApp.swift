@@ -11,6 +11,9 @@ struct ReadalongApp: App {
                 .environmentObject(store)
                 .environmentObject(speech)
                 .tint(Theme.acc)
+                .task {
+                    if Settings.shared.engine == "kokoro" { KokoroModel.shared.ensureLoaded() }
+                }
         }
     }
 }

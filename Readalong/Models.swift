@@ -39,9 +39,14 @@ final class Settings: ObservableObject {
     @Published var fontSize: Double { didSet { d.set(fontSize, forKey: "fontSize") } }
     @Published var voiceID: String { didSet { d.set(voiceID, forKey: "voiceID") } }
     @Published var quizEvery: Int { didSet { d.set(quizEvery, forKey: "quizEvery") } }
+    /// "kokoro" (natural, on-device AI voices) or "apple" (iPhone voices)
+    @Published var engine: String { didSet { d.set(engine, forKey: "engine") } }
+    @Published var kokoroVoice: String { didSet { d.set(kokoroVoice, forKey: "kokoroVoice") } }
 
     private init() {
         let d = UserDefaults.standard
+        engine = d.string(forKey: "engine") ?? "apple"
+        kokoroVoice = d.string(forKey: "kokoroVoice") ?? "af_heart"
         rate = d.object(forKey: "rate") as? Double ?? 1.0
         fontSize = d.object(forKey: "fontSize") as? Double ?? 20
         voiceID = d.string(forKey: "voiceID") ?? ""
