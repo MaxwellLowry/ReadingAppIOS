@@ -36,7 +36,7 @@ jobs:
             -derivedDataPath build -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build | tee xcodebuild.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
-          if [ ! -d build/Build/Products/Release-iphoneos/Readalong.app ]; then
+          if [ ! -f build/Build/Products/Release-iphoneos/Readalong.app/Readalong ] || grep -q "BUILD FAILED" xcodebuild.log; then
             grep -E "error:" xcodebuild.log | sed -E 's#^/Users/runner/work/[^ ]*/Readalong/##' | sort -u | head -10 | while IFS= read -r l; do echo "::error::$l"; done
             grep -E "error:" xcodebuild.log | sort -u | head -60 > errors.txt || true
             [ -s errors.txt ] || tail -40 xcodebuild.log | while IFS= read -r l; do echo "::warning::$l"; done
