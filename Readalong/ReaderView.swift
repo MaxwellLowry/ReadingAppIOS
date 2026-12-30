@@ -19,6 +19,7 @@ struct ReaderView: View {
     @State private var paras: [[String]] = []
     @State private var flat: [String] = []
     @State private var showSettings = false
+    @State private var showSpeed = false
     @State private var quiz: QuizContext?
     @State private var toast: String?
 
@@ -53,6 +54,11 @@ struct ReaderView: View {
                 .toolbar {
                     ToolbarItem(placement: .principal) { chapterMenu(book: book, prog: prog) }
                     ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            speech.stop()
+                            showSpeed = true
+                        } label: { Image(systemName: "bolt.fill") }
+                            .accessibilityLabel("Speed read")
                         Button { finish() } label: { Image(systemName: "checkmark.circle") }
                             .accessibilityLabel("I finished this chapter")
                         Button { showSettings = true } label: { Image(systemName: "textformat.size") }
@@ -71,6 +77,12 @@ struct ReaderView: View {
         }
         .onChange(of: speech.sentence) { _, _ in save() }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .fullScreenCover(isPresented: $showSpeed) {
+            SpeedReadView(sentences: flat, start: speech.sentence) { s in
+                speech.load(flat, start: s, title: book?.title ?? "")
+                save()
+            }
+        }
         .fullScreenCover(item: $quiz) { ctx in
             QuizView(ctx: ctx) { kind, pct in
                 if var p = prog {
